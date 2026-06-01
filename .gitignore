@@ -1,0 +1,7 @@
+.venv/
+.pytest_cache/
+__pycache__/
+*.pyc
+jobs.db
+.env
+job_queue_system.egg-info/
