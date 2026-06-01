@@ -1,6 +1,6 @@
 from datetime import datetime, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import Job
@@ -14,7 +14,7 @@ async def claim_next_job(
     now = datetime.utcnow()
 
     result = await db.execute(
-        select(Job)
+        select(Job.id)
         .where(Job.status == "PENDING")
         .where(Job.next_run_at <= now)
         .order_by(Job.priority.desc(), Job.created_at.asc())
@@ -22,22 +22,36 @@ async def claim_next_job(
         .limit(1)
     )
 
-    job = result.scalar_one_or_none()
+    job_id = result.scalar_one_or_none()
 
-    if job is None:
+    if job_id is None:
         return None
 
-    job.status = "PROCESSING"
-    job.attempts += 1
-    job.locked_by = worker_id
-    job.locked_until = now + timedelta(seconds=lease_seconds)
-    job.heartbeat_at = now
-    job.updated_at = now
+    locked_until = now + timedelta(seconds=lease_seconds)
 
-    if job.started_at is None:
-        job.started_at = now
+    update_result = await db.execute(
+        update(Job)
+        .where(Job.id == job_id)
+        .where(Job.status == "PENDING")
+        .values(
+            status="PROCESSING",
+            attempts=Job.attempts + 1,
+            locked_by=worker_id,
+            locked_until=locked_until,
+            heartbeat_at=now,
+            updated_at=now,
+            started_at=now,
+        )
+    )
+
+    if update_result.rowcount != 1:
+        await db.rollback()
+        return None
 
     await db.commit()
-    await db.refresh(job)
 
-    return job
+    claimed_result = await db.execute(
+        select(Job).where(Job.id == job_id)
+    )
+
+    return claimed_result.scalar_one()

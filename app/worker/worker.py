@@ -1,4 +1,6 @@
 import asyncio
+import logging
+import signal
 import uuid
 from datetime import datetime
 
@@ -13,21 +15,61 @@ from app.worker.handlers.report import handle_report
 from app.worker.handlers.webhook import handle_webhook
 
 
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s %(message)s",
+)
+
+logger = logging.getLogger(__name__)
+
+shutdown_event = asyncio.Event()
+
+
+def request_shutdown():
+    shutdown_event.set()
+
+
+async def process_job(job):
+    if job.type == "EMAIL":
+        return await handle_email(job.payload)
+
+    if job.type == "WEBHOOK":
+        return await handle_webhook(job.payload)
+
+    if job.type == "REPORT":
+        return await handle_report(job.payload)
+
+    if job.type == "BATCH":
+        return await handle_batch(job.payload)
+
+    raise ValueError(f"Unsupported job type: {job.type}")
+
+
 async def worker_loop():
     worker_id = str(uuid.uuid4())
 
-    while True:
+    logger.info("worker started", extra={"worker_id": worker_id})
+
+    while not shutdown_event.is_set():
         async with AsyncSessionLocal() as db:
             promoted_count = await promote_scheduled_jobs(db)
-
             if promoted_count:
-                print(f"promoted scheduled jobs count={promoted_count}")
+                logger.info(
+                    "promoted scheduled jobs",
+                    extra={
+                        "worker_id": worker_id,
+                        "count": promoted_count,
+                    },
+                )
 
             recovered_count = await recover_expired_jobs(db)
-
             if recovered_count:
-                print(
-                    f"recovered expired jobs count={recovered_count}"
+                logger.info(
+                    "recovered expired jobs",
+                    extra={
+                        "worker_id": worker_id,
+                        "count": recovered_count,
+                    },
                 )
 
             job = await claim_next_job(
@@ -36,33 +78,27 @@ async def worker_loop():
             )
 
             if job is None:
-                await asyncio.sleep(2)
+                try:
+                    await asyncio.wait_for(
+                        shutdown_event.wait(),
+                        timeout=2,
+                    )
+                except asyncio.TimeoutError:
+                    pass
                 continue
 
-            print(
-                f"claimed job id={job.id} "
-                f"type={job.type} "
-                f"attempt={job.attempts}"
+            logger.info(
+                "claimed job",
+                extra={
+                    "worker_id": worker_id,
+                    "job_id": job.id,
+                    "job_type": job.type,
+                    "attempt": job.attempts,
+                },
             )
 
             try:
-                if job.type == "EMAIL":
-                    result = await handle_email(job.payload)
-
-                elif job.type == "WEBHOOK":
-                    result = await handle_webhook(job.payload)
-
-                elif job.type == "REPORT":
-                    result = await handle_report(job.payload)
-
-                elif job.type == "BATCH":
-                    result = await handle_batch(job.payload)
-
-                else:
-                    raise ValueError(
-                        f"Unsupported job type: {job.type}"
-                    )
-
+                result = await process_job(job)
                 now = datetime.utcnow()
 
                 job.status = "COMPLETED"
@@ -74,13 +110,43 @@ async def worker_loop():
                 job.locked_until = None
                 job.heartbeat_at = None
 
+                logger.info(
+                    "completed job",
+                    extra={
+                        "worker_id": worker_id,
+                        "job_id": job.id,
+                    },
+                )
+
             except Exception as exc:
                 apply_failure_retry(job, str(exc))
+
+                logger.exception(
+                    "job failed",
+                    extra={
+                        "worker_id": worker_id,
+                        "job_id": job.id,
+                    },
+                )
 
             await db.commit()
 
         await asyncio.sleep(0.1)
 
+    logger.info("worker stopped", extra={"worker_id": worker_id})
+
+
+async def main():
+    loop = asyncio.get_running_loop()
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, request_shutdown)
+        except NotImplementedError:
+            pass
+
+    await worker_loop()
+
 
 if __name__ == "__main__":
-    asyncio.run(worker_loop())
+    asyncio.run(main())

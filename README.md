@@ -15,6 +15,9 @@ A distributed background job processing system built with FastAPI, SQLAlchemy As
 - Priority-based execution
 - Health endpoint
 - Multiple job types
+- Graceful worker shutdown
+- Structured worker logging
+- Alembic migration setup
 
 ## Supported Job Types
 
@@ -141,7 +144,7 @@ Implemented:
 - Idempotency
 - Priority ordering
 - Health endpoint
-- Automated tests
+- 13 automated tests covering API, scheduling, retry, recovery, priority and worker processing
 
 Planned improvements:
 
