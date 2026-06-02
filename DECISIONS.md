@@ -23,11 +23,11 @@ The implementation includes:
 FOR UPDATE SKIP LOCKED
 ```
 
-for PostgreSQL compatibility.
+for PostgreSQL compatibility and conditional updates to reduce duplicate-claim risk.
 
 ### Why
 
-This prevents multiple workers from processing the same job simultaneously and keeps PostgreSQL as the source of truth.
+This prevents multiple workers from processing the same job simultaneously and keeps the database as the source of truth.
 
 ### Trade-offs
 
@@ -55,6 +55,14 @@ Each claimed job receives:
 
 - locked_by
 - locked_until
+- heartbeat_at
+
+Workers periodically renew ownership while processing by updating:
+
+- heartbeat_at
+- locked_until
+
+This prevents long-running jobs from being incorrectly recovered while still actively executing.
 
 If a worker crashes and the lease expires, the recovery process detects the stale job and either:
 
@@ -63,16 +71,18 @@ If a worker crashes and the lease expires, the recovery process detects the stal
 
 ### Why
 
-Jobs must never remain in `PROCESSING` forever.
+Jobs must never remain in `PROCESSING` forever while also avoiding duplicate execution of healthy long-running jobs.
 
 ### What happens if a worker crashes mid-job
 
 1. Worker claims job.
 2. Job enters `PROCESSING`.
-3. Worker crashes.
-4. Lease expires.
-5. Recovery loop detects expiration.
-6. Job is returned to execution flow or marked failed.
+3. Worker periodically renews its lease.
+4. Worker crashes.
+5. Heartbeats stop.
+6. Lease eventually expires.
+7. Recovery loop detects expiration.
+8. Job is returned to execution flow or marked failed.
 
 ---
 
@@ -96,28 +106,165 @@ Higher priority jobs should execute first while preserving FIFO ordering within 
 
 ### Approach chosen
 
-Fixed backoff schedule.
+Exponential backoff with configurable maximum attempts.
 
 ### Timing
 
+Delay is calculated using:
+
+```text
+delay = 10 * (2 ^ (attempts - 1))
+```
+
+Examples:
+
 - Attempt 1 failure → retry after 10 seconds
-- Attempt 2 failure → retry after 30 seconds
-- Attempt 3 failure → permanently FAILED
+- Attempt 2 failure → retry after 20 seconds
+- Attempt 3 failure → retry after 40 seconds
+
+Retries continue until `max_attempts` is reached.
+
+After the final allowed attempt, the job is marked as `FAILED`.
 
 ### Why
 
-Simple, predictable, and sufficient for this assignment.
+Exponential backoff reduces pressure on external systems, avoids retry storms, and provides a more production-oriented retry strategy.
 
 ---
 
-## 5. One Thing I Would Do Differently With More Time
+## 5. Explicit State Machine
 
-If given more time I would:
+### Approach chosen
 
-- Complete PostgreSQL migration
-- Add full Alembic migration workflow
-- Add concurrency stress tests
-- Add Redis wake-up optimization
+All job state transitions are validated through a centralized state machine.
+
+Supported transitions:
+
+```text
+SCHEDULED  -> PENDING, CANCELLED
+PENDING    -> PROCESSING, CANCELLED
+PROCESSING -> COMPLETED, FAILED
+FAILED     -> PENDING
+COMPLETED  -> terminal
+CANCELLED  -> terminal
+```
+
+### Why
+
+This prevents invalid state transitions and keeps workflow rules centralized and testable.
+
+---
+
+## 6. SQLite vs PostgreSQL
+
+### Approach chosen
+
+SQLite was used for development and testing speed.
+
+The design targets PostgreSQL as the intended production database.
+
+### Why
+
+SQLite provides a lightweight setup for local development while PostgreSQL offers stronger concurrency guarantees and full support for row-level locking.
+
+### Trade-offs
+
+Advantages:
+
+- Fast local setup
+- No external dependencies
+
+Disadvantages:
+
+- Limited concurrency behavior compared to PostgreSQL
+- Different locking semantics
+
+---
+
+## 7. Redis
+
+### Approach chosen
+
+Redis was intentionally not used as the source of truth.
+
+The database remains authoritative for job state.
+
+### Why
+
+Keeping a single source of truth simplifies correctness and recovery.
+
+Redis can later be added as an optimization layer for worker wake-up notifications.
+
+---
+
+## 8. Deferred Features
+
+### Job Event Log
+
+A dedicated `job_logs` table was considered for storing lifecycle events such as:
+
+- Job created
+- Job claimed
+- Job retried
+- Job failed
+- Job completed
+
+Due to time constraints, this feature was not implemented.
+
+For a production system, an append-only audit log would improve debugging, observability, and operational analysis.
+
+---
+
+## 9. What I Would Do With More Time
+
+- Complete PostgreSQL production deployment
+- Add additional database migrations
+- Add concurrency stress testing
+- Add audit/event logging (`job_logs`)
 - Add structured JSON logging
-- Add production-ready Docker setup
-- Replace naive UTC timestamps with timezone-aware UTC timestamps
+- Add monitoring and metrics integration
+- Migrate all timestamps to timezone-aware UTC
+
+---
+
+## 10. Accepted Tradeoff: At-Least-Once Execution
+
+This system intentionally provides at-least-once execution semantics.
+
+Under certain failure scenarios, such as worker crashes, lease expiration races, or retry after partial external side effects, a job may be executed more than once.
+
+The design prioritizes recovery, availability, and operational simplicity over exactly-once execution, which would require significantly more coordination and complexity.
+
+In production, business operations triggered by jobs should therefore be implemented as idempotent whenever possible.
+
+---
+
+## 11. Future Improvement: Dead Letter Queue
+
+In a production system, jobs that permanently fail after exhausting all retry attempts would be moved to a dedicated Dead Letter Queue (DLQ).
+
+Benefits:
+
+- Prevents repeated processing of poison messages
+- Allows manual investigation and replay
+- Improves operational visibility
+- Separates transient failures from permanently problematic jobs
+
+Due to time constraints, permanently failed jobs remain in the `FAILED` state and can be manually retried through the API.
+
+---
+
+## 12. Production Metrics
+
+If this system were deployed to production, I would monitor:
+
+- Queue depth
+- Processing latency
+- Job execution duration
+- Retry rate
+- Failure rate
+- Recovery events
+- Worker heartbeat health
+- Number of expired leases
+- Jobs stuck in PROCESSING
+- Dead-lettered jobs

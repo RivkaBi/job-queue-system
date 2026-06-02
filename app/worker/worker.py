@@ -2,8 +2,11 @@ import asyncio
 import logging
 import signal
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 
+from sqlalchemy import update
+
+from app.db.models import Job
 from app.db.session import AsyncSessionLocal
 from app.services.claim import claim_next_job
 from app.services.recovery import recover_expired_jobs
@@ -24,6 +27,9 @@ logger = logging.getLogger(__name__)
 
 shutdown_event = asyncio.Event()
 
+HEARTBEAT_INTERVAL_SECONDS = 10
+LEASE_SECONDS = 60
+
 
 def request_shutdown():
     shutdown_event.set()
@@ -43,6 +49,27 @@ async def process_job(job):
         return await handle_batch(job.payload)
 
     raise ValueError(f"Unsupported job type: {job.type}")
+
+
+async def heartbeat_job(job_id, worker_id):
+    while not shutdown_event.is_set():
+        await asyncio.sleep(HEARTBEAT_INTERVAL_SECONDS)
+
+        now = datetime.utcnow()
+
+        async with AsyncSessionLocal() as db:
+            await db.execute(
+                update(Job)
+                .where(Job.id == job_id)
+                .where(Job.status == "PROCESSING")
+                .where(Job.locked_by == worker_id)
+                .values(
+                    heartbeat_at=now,
+                    locked_until=now + timedelta(seconds=LEASE_SECONDS),
+                    updated_at=now,
+                )
+            )
+            await db.commit()
 
 
 async def worker_loop():
@@ -97,6 +124,10 @@ async def worker_loop():
                 },
             )
 
+            heartbeat_task = asyncio.create_task(
+                heartbeat_job(job.id, worker_id)
+            )
+
             try:
                 result = await process_job(job)
                 now = datetime.utcnow()
@@ -128,6 +159,13 @@ async def worker_loop():
                         "job_id": job.id,
                     },
                 )
+
+            finally:
+                heartbeat_task.cancel()
+                try:
+                    await heartbeat_task
+                except asyncio.CancelledError:
+                    pass
 
             await db.commit()
 
