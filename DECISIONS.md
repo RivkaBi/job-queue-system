@@ -86,6 +86,37 @@ Jobs must never remain in `PROCESSING` forever while also avoiding duplicate exe
 
 ---
 
+## 2.1 Operational Assumptions
+
+The recovery and ownership model relies on the following assumptions:
+
+- Heartbeat renewal occurs more frequently than lease expiration.
+- The current implementation renews ownership every 10 seconds with a 60 second lease duration.
+- If a worker crashes before committing a transaction, the transaction is rolled back and the job remains claimable.
+- If a worker crashes after committing `PROCESSING` ownership but before completion, lease expiration and recovery return the job to the execution flow.
+- Recovery prioritizes availability and progress over exactly-once execution guarantees.
+- External job handlers should be designed to be idempotent whenever they interact with external systems.
+
+### Failure Scenarios Considered
+
+#### Worker crashes before claiming
+
+The job remains `PENDING` and is available for another worker.
+
+#### Worker crashes after claiming
+
+The job remains in `PROCESSING` until the lease expires. Recovery then returns it to the execution flow or marks it as permanently failed.
+
+#### Worker crashes during execution
+
+The lease eventually expires and recovery handles the job according to retry policy.
+
+#### Worker crashes during completion
+
+The outcome depends on the transaction boundary and may result in re-execution. This is one of the reasons the system explicitly adopts at-least-once execution semantics.
+
+---
+
 ## 3. Priority Queue Implementation
 
 ### Approach chosen
@@ -259,8 +290,10 @@ Due to time constraints, permanently failed jobs remain in the `FAILED` state an
 If this system were deployed to production, I would monitor:
 
 - Queue depth
+- Queue wait time
 - Processing latency
 - Job execution duration
+- Successful completion rate
 - Retry rate
 - Failure rate
 - Recovery events

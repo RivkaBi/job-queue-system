@@ -300,28 +300,76 @@ Duplicate requests using the same idempotency key return the existing job instea
 
 ## Production Considerations
 
-### At-Least-Once Execution
+The current implementation focuses on correctness, reliability, and recovery behavior while keeping the architecture intentionally simple.
 
-The system is designed with at-least-once execution semantics.
+The following sections describe operational and production-oriented considerations that would guide future evolution of the system.
 
-This means jobs are recoverable after worker crashes, but in rare failure scenarios a job may be executed more than once.
+---
 
-For production usage, job handlers should be designed to be idempotent whenever they trigger external side effects.
+## Observability
+
+The worker emits logs for key lifecycle events, including:
+
+- Worker startup and shutdown
+- Job claim events
+- Job completion
+- Job failures with exception details
+- Scheduled job promotion
+- Recovery of expired leases
+- Retry execution
+
+These logs provide operational visibility and help diagnose worker, scheduling, and recovery issues in production environments.
+
+---
+
+## Operational Notes
+
+### Lease Ownership
+
+Workers use lease-based ownership to reduce duplicate processing risk.
+
+Each claimed job receives:
+
+- `locked_by`
+- `locked_until`
+- `heartbeat_at`
+
+Workers periodically renew ownership while processing.
+
+If a worker crashes and lease renewal stops, the recovery process can safely reclaim the job after lease expiration.
+
+### Execution Guarantees
+
+The system intentionally provides **at-least-once execution semantics**.
+
+Under certain failure scenarios, a job may be executed more than once.
+
+For production usage, handlers that trigger external side effects should be implemented as idempotent whenever possible.
 
 ### Dead Letter Queue
 
-A future production version would include a Dead Letter Queue for jobs that permanently fail after retry exhaustion.
+A future production version would include a Dead Letter Queue (DLQ) for jobs that permanently fail after retry exhaustion.
 
-This would improve debugging, replay workflows, and operational visibility.
+Benefits include:
+
+- Isolation of poison messages
+- Simplified operational debugging
+- Replay capabilities
+- Improved visibility into recurring failures
+
+Due to time constraints, permanently failed jobs currently remain in the `FAILED` state and can be manually retried through the API.
 
 ### Recommended Metrics
 
 Important production metrics would include:
 
 - Queue depth
+- Queue wait time
 - Processing latency
+- Job execution duration
+- Successful completion rate
 - Retry rate
 - Failure rate
 - Worker heartbeat health
 - Recovery events
-- Job execution duration
+- Expired lease count
