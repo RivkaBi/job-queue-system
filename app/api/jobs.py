@@ -13,6 +13,7 @@ from app.schemas.jobs import (
     JobResponse,
     JobSummaryResponse,
 )
+from app.services.state_machine import validate_transition
 
 router = APIRouter(prefix="/jobs", tags=["jobs"])
 
@@ -143,7 +144,9 @@ async def cancel_job(
             detail="Job not found",
         )
 
-    if job.status not in {"SCHEDULED", "PENDING"}:
+    try:
+        validate_transition(job.status, "CANCELLED")
+    except ValueError:
         raise HTTPException(
             status_code=409,
             detail="Only SCHEDULED or PENDING jobs can be cancelled",
@@ -156,6 +159,7 @@ async def cancel_job(
     await db.refresh(job)
 
     return job
+
 
 @router.post("/{job_id}/retry", response_model=JobResponse)
 async def retry_job(
@@ -174,7 +178,9 @@ async def retry_job(
             detail="Job not found",
         )
 
-    if job.status != "FAILED":
+    try:
+        validate_transition(job.status, "PENDING")
+    except ValueError:
         raise HTTPException(
             status_code=409,
             detail="Only FAILED jobs can be retried",
